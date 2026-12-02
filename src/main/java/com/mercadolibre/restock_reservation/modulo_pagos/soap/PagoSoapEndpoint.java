@@ -3,6 +3,8 @@ package com.mercadolibre.restock_reservation.modulo_pagos.soap;
 import com.mercadolibre.restock_reservation.modulo_pagos.service.PagoService;
 import com.mercadolibre.restock_reservation.modulo_pagos.soap.dto.ProcesarPagoRequest;
 import com.mercadolibre.restock_reservation.modulo_pagos.soap.dto.ProcesarPagoResponse;
+import com.mercadolibre.restock_reservation.shared.model.Pago;
+
 import org.springframework.ws.server.endpoint.annotation.Endpoint;
 import org.springframework.ws.server.endpoint.annotation.PayloadRoot;
 import org.springframework.ws.server.endpoint.annotation.RequestPayload;
@@ -24,10 +26,12 @@ public class PagoSoapEndpoint {
         ProcesarPagoResponse response = new ProcesarPagoResponse();
 
         try {
-            pagoService.procesarPago(request.getReservaId());
-            response.setEstado("APROBADO");
-            response.setCodigoTransaccion("TXN-SOAP-" + System.currentTimeMillis());
-            response.setMensaje("Pago procesado exitosamente vía SOAP");
+            Pago pago = pagoService.procesarPago(request.getReservaId());
+            response.setEstado(pago.getEstado());
+            response.setCodigoTransaccion(pago.getTransaccionExternaId());
+            response.setMensaje("APROBADO".equals(pago.getEstado())
+            ? "Pago procesado exitosamente."
+            		: "El pago fue rechazado.");
         } catch (Exception e) {
             response.setEstado("RECHAZADO");
             response.setCodigoTransaccion("TXN-ERROR");
