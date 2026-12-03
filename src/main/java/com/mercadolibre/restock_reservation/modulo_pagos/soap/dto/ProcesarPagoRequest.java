@@ -8,6 +8,7 @@ public class ProcesarPagoRequest {
     private Long reservaId;
     private Double monto;
     private String tarjeta;
+    private String claveIdempotencia;
 
     @XmlElement(namespace = "http://mercadolibre.com/pagos")
     public Long getReservaId() { return reservaId; }
@@ -20,4 +21,8 @@ public class ProcesarPagoRequest {
     @XmlElement(namespace = "http://mercadolibre.com/pagos")
     public String getTarjeta() { return tarjeta; }
     public void setTarjeta(String tarjeta) { this.tarjeta = tarjeta; }
+
+    @XmlElement(namespace = "http://mercadolibre.com/pagos")
+    public String getClaveIdempotencia() { return claveIdempotencia; }
+    public void setClaveIdempotencia(String claveIdempotencia) { this.claveIdempotencia = claveIdempotencia; }
 }
