@@ -1,143 +1,288 @@
 package com.mercadolibre.restock_reservation.modulo_reservas.service;
 
-import com.mercadolibre.restock_reservation.shared.dto.ListaEsperaRequestDTO;
-import com.mercadolibre.restock_reservation.shared.model.ListaEspera;
+import com.mercadolibre.restock_reservation.config.ReservaProperties;
+import com.mercadolibre.restock_reservation.infra.messaging.EventPublisher;
+import com.mercadolibre.restock_reservation.modulo_catalogo.dto.ProductoDetalleResponse;
+import com.mercadolibre.restock_reservation.modulo_catalogo.dto.UsuarioResponse;
+import com.mercadolibre.restock_reservation.modulo_pagos.dto.PagoResponse;
+import com.mercadolibre.restock_reservation.modulo_reservas.dto.CrearReservaRequest;
+import com.mercadolibre.restock_reservation.modulo_reservas.dto.ReservaDetalleResponse;
+import com.mercadolibre.restock_reservation.modulo_reservas.dto.ReservaResponse;
+import com.mercadolibre.restock_reservation.shared.event.EventoRestock;
+import com.mercadolibre.restock_reservation.shared.model.Categoria;
+import com.mercadolibre.restock_reservation.shared.model.EstadoReserva;
 import com.mercadolibre.restock_reservation.shared.model.Producto;
 import com.mercadolibre.restock_reservation.shared.model.Reserva;
-import com.mercadolibre.restock_reservation.shared.repository.ListaEsperaRepository;
+import com.mercadolibre.restock_reservation.shared.model.RolUsuario;
+import com.mercadolibre.restock_reservation.shared.model.Usuario;
+import com.mercadolibre.restock_reservation.shared.repository.CategoriaRepository;
+import com.mercadolibre.restock_reservation.shared.repository.PagoRepository;
 import com.mercadolibre.restock_reservation.shared.repository.ProductoRepository;
 import com.mercadolibre.restock_reservation.shared.repository.ReservaRepository;
+import com.mercadolibre.restock_reservation.shared.repository.UsuarioRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
+import java.time.Clock;
 import java.util.List;
-import java.util.Optional;
 
+/**
+ * Reglas de negocio de la reserva: crear, expirar, decidir y cancelar.
+ *
+ * La reserva nace PENDIENTE_PAGO y ocupa cupo del producto. Cuando el
+ * comprador paga, la reserva pasa a PAGADA y espera stock. La asignación
+ * FIFO vive en {@link AsignacionService}.
+ */
 @Service
+@RequiredArgsConstructor
+@Slf4j
 public class ReservaService {
 
-    private final ProductoRepository productoRepository;
-    private final ListaEsperaRepository listaEsperaRepository;
     private final ReservaRepository reservaRepository;
+    private final UsuarioRepository usuarioRepository;
+    private final ProductoRepository productoRepository;
+    private final CategoriaRepository categoriaRepository;
+    private final PagoRepository pagoRepository;
     private final EventPublisher eventPublisher;
-
-    public ReservaService(ProductoRepository productoRepository,
-                          ListaEsperaRepository listaEsperaRepository,
-                          ReservaRepository reservaRepository,
-                          EventPublisher eventPublisher) {
-        this.productoRepository = productoRepository;
-        this.listaEsperaRepository = listaEsperaRepository;
-        this.reservaRepository = reservaRepository;
-        this.eventPublisher = eventPublisher;
-    }
-
-    // 1. Anotar comprador en la lista de espera
-    public ListaEspera anotarEnListaEspera(Long productoId, ListaEsperaRequestDTO request) {
-        ListaEspera lista = new ListaEspera();
-        lista.setProductoId(productoId);
-        lista.setCompradorId(request.getCompradorId());
-        lista.setCantidadSolicitada(request.getCantidad());
-        lista.setCantidadPendiente(request.getCantidad());
-        lista.setEstado("ESPERANDO");
-        return listaEsperaRepository.save(lista);
-    }
+    private final ReservaProperties reservaProperties;
+    private final Clock clock;
 
     @Transactional
-    public void reponerStock(Long productoId, int cantidad) {
-        if (cantidad <= 0) throw new IllegalArgumentException("La cantidad debe ser mayor a 0");
-        if (productoRepository.incrementarStock(productoId, cantidad) == 0) {
-            throw new RuntimeException("Producto no encontrado");
+    public Reserva crearReserva(CrearReservaRequest request) {
+        Usuario usuario = usuarioRepository.findById(request.getUsuarioId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Usuario no encontrado"));
+
+        if (usuario.getRol() != RolUsuario.COMPRADOR) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Solo un comprador puede crear una reserva");
         }
 
-        eventPublisher.publicarEvento("stock.repuesto", "Producto ID: " + productoId + " - Cantidad: " + cantidad);
-        procesarListaEspera(productoId);
-    }
+        // El lock serializa el cálculo de cupo de las reservas concurrentes.
+        Producto producto = productoRepository.findByIdForUpdate(request.getProductoId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Producto no encontrado"));
 
-    @Transactional
-    public void expirarReserva(Long reservaId) {
-        Reserva reserva = reservaRepository.findById(reservaId).orElseThrow();
-        if (!"PENDIENTE_PAGO".equals(reserva.getEstado())) return; // ya fue pagada o expirada
+        // El límite de unidades es acumulado por comprador, no total del producto.
+        long comprometidas = reservaRepository.sumCantidadComprometidaPorUsuario(
+                producto.getId(), usuario.getId(), EstadoReserva.activos());
 
-        reserva.setEstado("EXPIRADA");
+        if (comprometidas + request.getCantidad() > producto.getLimiteUnidades()) {
+            long disponibles = Math.max(0, producto.getLimiteUnidades() - comprometidas);
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Ya tenés " + comprometidas + " unidades activas de este producto. "
+                            + "Podés reservar hasta " + disponibles + " más.");
+        }
+
+        Reserva reserva = Reserva.crear(
+                producto.getId(),
+                usuario.getId(),
+                request.getCantidad(),
+                producto.getPrecio(),
+                producto.getMinutosParaPagar(),
+                reservaProperties.getDiasEntrega(),
+                reservaProperties.getDiasGracia(),
+                clock.instant()
+        );
+
         reservaRepository.save(reserva);
 
-        productoRepository.liberarStock(reserva.getProductoId(), reserva.getCantidad());
-        eventPublisher.publicarEvento("reserva.expirada", "Reserva ID: " + reservaId);
+        eventPublisher.publicarDespuesDelCommit(
+                EventoRestock.RESERVA_CREADA,
+                EventoRestock.reservaCreada(reserva)
+        );
 
-        procesarListaEspera(reserva.getProductoId());
+        log.info("Reserva {} creada para el producto {} ({} unidades)",
+                reserva.getId(), producto.getId(), reserva.getCantidadSolicitada());
+
+        return reserva;
     }
 
-    // 3. Procesar la lista FIFO (El que pidió primero, se lleva lo que pueda)
-    private void procesarListaEspera(Long productoId) {
-        List<ListaEspera> lista = listaEsperaRepository.findByProductoIdAndEstadoOrderByFechaSolicitud(productoId, "ESPERANDO");
-
-        for (ListaEspera comprador : lista) {
-            Producto producto = productoRepository.findById(productoId).orElseThrow();
-
-            if (producto.getStockDisponible() <= 0) break;
-
-            int cantidadAAsignar = Math.min(producto.getStockDisponible(), comprador.getCantidadPendiente());
-
-            if (cantidadAAsignar <= 0) continue;
-
-            int filasAfectadas = productoRepository.descontarStock(productoId, cantidadAAsignar);
-            if (filasAfectadas == 0) break;
-
-            Reserva reserva = new Reserva();
-            reserva.setProductoId(productoId);
-            reserva.setCompradorId(comprador.getCompradorId());
-            reserva.setCantidad(cantidadAAsignar);
-            reserva.setMonto(producto.getPrecio().multiply(BigDecimal.valueOf(cantidadAAsignar)));
-            reserva.setEstado("PENDIENTE_PAGO");
-            reserva.setFechaVencimiento(LocalDateTime.now().plusMinutes(producto.getTiempoReservaMinutos()));
-            reservaRepository.save(reserva);
-
-            comprador.setCantidadPendiente(comprador.getCantidadPendiente() - cantidadAAsignar);
-            if (comprador.getCantidadPendiente() == 0) {
-                comprador.setEstado("RESERVADO");
-            }
-            listaEsperaRepository.save(comprador);
-
-            eventPublisher.publicarEvento("reserva.creada", "Reserva ID: " + reserva.getId());
-        }
-    }
-
-    // 4. Consultas
-    public Optional<Reserva> consultarReserva(Long id) {
-        return reservaRepository.findById(id);
-    }
-
-    public List<ListaEspera> consultarListaEspera(Long productoId) {
-        return listaEsperaRepository.findByProductoIdOrderByFechaSolicitud(productoId);
-    }
-
-    public long consultarDemanda(Long productoId) {
-        return listaEsperaRepository.countByProductoIdAndEstado(productoId, "ESPERANDO");
-    }
-
-    // 5. Reserva directa (si alguien compra sin lista de espera)
+    /**
+     * Job 1: la reserva venció sin pagar. Se libera el cupo automáticamente
+     * porque el estado deja de ser activo.
+     */
     @Transactional
-    public Reserva crearReservaDirecta(Long productoId, Integer cantidad) {
-        Producto producto = productoRepository.findById(productoId)
-                .orElseThrow(() -> new RuntimeException("Producto no encontrado"));
-
-        int filasAfectadas = productoRepository.descontarStock(productoId, cantidad);
-        if (filasAfectadas == 0) {
-            throw new RuntimeException("Stock insuficiente");
+    public void expirar(Long reservaId) {
+        Reserva reserva = buscarParaActualizar(reservaId);
+        if (reserva.getEstado() != EstadoReserva.PENDIENTE_PAGO) {
+            return;
         }
 
-        Reserva reserva = new Reserva();
-        reserva.setProductoId(productoId);
-        reserva.setCompradorId(1L);
-        reserva.setCantidad(cantidad);
-        reserva.setMonto(producto.getPrecio().multiply(BigDecimal.valueOf(cantidad)));
-        reserva.setEstado("PENDIENTE_PAGO");
-        reserva.setFechaVencimiento(LocalDateTime.now().plusMinutes(producto.getTiempoReservaMinutos()));
+        reserva.expirar();
+        reservaRepository.save(reserva);
 
-        Reserva guardada = reservaRepository.save(reserva);
-        eventPublisher.publicarEvento("reserva.creada", "Reserva Directa ID: " + guardada.getId());
-        return guardada;
+        eventPublisher.publicarDespuesDelCommit(
+                EventoRestock.RESERVA_EXPIRADA,
+                EventoRestock.reservaExpirada(reserva)
+        );
+
+        log.info("Reserva {} expirada por falta de pago", reserva.getId());
+    }
+
+    /**
+     * Job 2: se cumplieron los 7 días de entrega y hay que preguntarle al comprador.
+     */
+    @Transactional
+    public void marcarEntregaVencida(Long reservaId) {
+        Reserva reserva = buscarParaActualizar(reservaId);
+        if (reserva.getEstado() != EstadoReserva.PAGADA
+                && reserva.getEstado() != EstadoReserva.PARCIALMENTE_ASIGNADA) {
+            return;
+        }
+
+        reserva.marcarPlazoVencido();
+        reservaRepository.save(reserva);
+
+        eventPublisher.publicarDespuesDelCommit(
+                EventoRestock.PLAZO_ENTREGA_VENCIDO,
+                EventoRestock.plazoEntregaVencido(reserva)
+        );
+
+        log.info("Reserva {} pasó a ESPERANDO_DECISION (plazo de entrega vencido)", reserva.getId());
+    }
+
+    /**
+     * El comprador decide seguir esperando stock durante el período de gracia.
+     */
+    @Transactional
+    public Reserva seguirEsperando(Long reservaId) {
+        Reserva reserva = buscarParaActualizar(reservaId);
+
+        if (reserva.getEstado() != EstadoReserva.ESPERANDO_DECISION) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "La reserva no está esperando una decisión: " + reserva.getEstado());
+        }
+
+        reserva.seguirEsperando(reservaProperties.getDiasGracia(), clock.instant());
+        return reservaRepository.save(reserva);
+    }
+
+    /**
+     * El comprador cancela en cualquier estado que lo permita.
+     * Se libera TODO lo asignado y se reembolsa TODO lo pagado.
+     */
+    @Transactional
+    public Reserva cancelarPorUsuario(Long reservaId) {
+        Reserva reserva = buscarParaActualizar(reservaId);
+
+        if (!reserva.getEstado().admiteCancelacionUsuario()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "No se puede cancelar la reserva en estado " + reserva.getEstado());
+        }
+
+        reserva.cancelarPorUsuario();
+        return ejecutarCancelacion(reserva);
+    }
+
+    /**
+     * Job 3: se venció el período de gracia. Se cancela, se libera el stock
+     * y se reembolsa para que otro comprador pueda recibirlo.
+     */
+    @Transactional
+    public void cancelarPorDemora(Long reservaId) {
+        Reserva reserva = buscarParaActualizar(reservaId);
+        if (reserva.getEstado() != EstadoReserva.EN_GRACIA) {
+            return;
+        }
+
+        reserva.cancelarPorDemora();
+        ejecutarCancelacion(reserva);
+    }
+
+    @Transactional(readOnly = true)
+    public Reserva obtener(Long reservaId) {
+        return reservaRepository.findById(reservaId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Reserva no encontrada"));
+    }
+
+    @Transactional(readOnly = true)
+    public List<Reserva> listarPorUsuario(Long usuarioId) {
+        return reservaRepository.findByUsuarioIdOrderByFechaCreacionDesc(usuarioId);
+    }
+
+    /**
+     * Respuesta anidada: reserva + comprador + producto (categoría y vendedor) + pagos.
+     */
+    @Transactional(readOnly = true)
+    public ReservaDetalleResponse obtenerDetalle(Long reservaId) {
+        Reserva reserva = obtener(reservaId);
+
+        Usuario usuario = usuarioRepository.findById(reserva.getUsuarioId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Usuario no encontrado"));
+
+        Producto producto = productoRepository.findById(reserva.getProductoId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Producto no encontrado"));
+
+        Categoria categoria = producto.getCategoriaId() == null ? null
+                : categoriaRepository.findById(producto.getCategoriaId()).orElse(null);
+
+        Usuario vendedor = usuarioRepository.findById(producto.getVendedorId()).orElse(null);
+
+        List<PagoResponse> pagos = pagoRepository
+                .findByReservaIdOrderByFechaCreacionAsc(reservaId)
+                .stream()
+                .map(PagoResponse::from)
+                .toList();
+
+        ReservaDetalleResponse detalle = new ReservaDetalleResponse();
+        detalle.setReserva(ReservaResponse.from(reserva));
+        detalle.setUsuario(UsuarioResponse.from(usuario));
+        detalle.setProducto(ProductoDetalleResponse.from(producto, categoria, vendedor));
+        detalle.setPagos(pagos);
+        return detalle;
+    }
+
+    /**
+     * Compensación común: liberar lo asignado, avisar para reasignar y reembolsar.
+     */
+    private Reserva ejecutarCancelacion(Reserva reserva) {
+        int liberadas = reserva.liberarAsignadas();
+        BigDecimal montoReembolso = reserva.getMontoPagado();
+
+        reservaRepository.save(reserva);
+
+        if (liberadas > 0) {
+            productoRepository.liberarStock(reserva.getProductoId(), liberadas);
+            eventPublisher.publicarDespuesDelCommit(
+                    EventoRestock.STOCK_LIBERADO,
+                    EventoRestock.stockLiberado(reserva.getProductoId(), liberadas)
+            );
+        }
+
+        eventPublisher.publicarDespuesDelCommit(
+                EventoRestock.RESERVA_CANCELADA,
+                EventoRestock.reservaCancelada(reserva)
+        );
+
+        if (montoReembolso.signum() > 0) {
+            eventPublisher.publicarDespuesDelCommit(
+                    EventoRestock.REEMBOLSO_SOLICITADO,
+                    EventoRestock.reembolsoSolicitado(
+                            reserva,
+                            montoReembolso,
+                            "reembolso-" + reserva.getId()
+                    )
+            );
+        }
+
+        log.info("Reserva {} cancelada. Unidades liberadas: {}. Reembolso: {}",
+                reserva.getId(), liberadas, montoReembolso);
+
+        return reserva;
+    }
+
+    private Reserva buscarParaActualizar(Long reservaId) {
+        return reservaRepository.findByIdForUpdate(reservaId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Reserva no encontrada"));
     }
 }

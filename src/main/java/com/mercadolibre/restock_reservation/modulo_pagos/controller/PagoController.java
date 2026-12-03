@@ -1,38 +1,44 @@
 package com.mercadolibre.restock_reservation.modulo_pagos.controller;
 
+import com.mercadolibre.restock_reservation.modulo_pagos.dto.PagoResponse;
 import com.mercadolibre.restock_reservation.modulo_pagos.service.PagoService;
-import com.mercadolibre.restock_reservation.shared.model.Pago;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import com.mercadolibre.restock_reservation.modulo_reservas.dto.ReservaDetalleResponse;
+import com.mercadolibre.restock_reservation.modulo_reservas.service.ReservaService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/pagos")
+@RequiredArgsConstructor
 public class PagoController {
 
     private final PagoService pagoService;
+    private final ReservaService reservaService;
 
-    public PagoController(PagoService pagoService) {
-        this.pagoService = pagoService;
-    }
-
+    /**
+     * Cobra la reserva indicada.
+     *
+     * El header Idempotency-Key es opcional: si no viene, el sistema genera
+     * una clave nueva. Si el cliente reintenta con la misma clave, se devuelve
+     * el mismo pago sin volver a cobrar.
+     */
     @PostMapping("/{reservaId}")
-    public ResponseEntity<?> procesarPago(@PathVariable Long reservaId) {
-        try {
-            Pago pago = pagoService.procesarPago(reservaId);
-            return ResponseEntity.ok(pago);
-        } catch (RuntimeException e) {
-            return ResponseEntity.status(400).body(e.getMessage());
-        }
+    public PagoResponse procesarPago(
+            @PathVariable Long reservaId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+        return PagoResponse.from(pagoService.procesarPago(reservaId, idempotencyKey));
     }
 
-    // Endpoint 4: Confirmar un pago (Callback)
-    @PostMapping("/{id}/confirmar")
-    public ResponseEntity<?> confirmarPago(@PathVariable Long id) {
-        try {
-            Pago pagoConfirmado = pagoService.confirmarPago(id);
-            return ResponseEntity.ok(pagoConfirmado);
-        } catch (RuntimeException e) {
-            return ResponseEntity.status(400).body(e.getMessage());
-        }
+    /**
+     * Detalle de la reserva con su historial de pagos y reembolsos.
+     */
+    @GetMapping("/reserva/{reservaId}")
+    public ReservaDetalleResponse listarPorReserva(@PathVariable Long reservaId) {
+        return reservaService.obtenerDetalle(reservaId);
     }
 }
