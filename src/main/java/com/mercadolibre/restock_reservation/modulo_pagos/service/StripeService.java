@@ -30,14 +30,24 @@ public class StripeService {
 
     public PaymentIntent crearPago(Long reservaId, BigDecimal monto,
                                    String moneda, String claveIdempotencia) throws StripeException {
+        return crearPago(reservaId, monto, moneda, claveIdempotencia, null);
+    }
+
+    public PaymentIntent crearPago(Long reservaId, BigDecimal monto,
+                                   String moneda, String claveIdempotencia,
+                                   String tarjeta) throws StripeException {
         long montoEnCentavos = monto.multiply(BigDecimal.valueOf(100)).longValue();
+
+        // Usa el PaymentMethod indicado (pm_...); si no es válido, cae en Visa 4242.
+        String metodoPago = (tarjeta != null && !tarjeta.isBlank() && tarjeta.startsWith("pm_"))
+                ? tarjeta
+                : "pm_card_visa";
 
         PaymentIntentCreateParams params = PaymentIntentCreateParams.builder()
                 .setAmount(montoEnCentavos)
                 .setCurrency(moneda)
                 .setDescription("Pago Reserva ID: " + reservaId)
-                // Tarjeta de prueba de Stripe (Visa 4242)
-                .setPaymentMethod("pm_card_visa")
+                .setPaymentMethod(metodoPago)
                 .setConfirm(true)
                 .setAutomaticPaymentMethods(
                         PaymentIntentCreateParams.AutomaticPaymentMethods.builder()

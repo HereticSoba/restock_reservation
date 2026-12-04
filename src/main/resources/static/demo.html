@@ -101,7 +101,7 @@
       </select>
     </div>
     <div id="badge-demanda" class="bg-white px-3 py-1 rounded-full border border-slate-200 text-slate-600">
-      <span id="demanda-count">0</span> personas en lista de espera
+      <span></span>Asegura tu stock con tu reserva
     </div>
   </div>
 
@@ -217,14 +217,14 @@
     <div id="seccion-checkout" class="hidden mt-6 bg-white rounded-lg shadow-sm border-2 border-[#3483FA] p-6">
       <div class="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
         <div>
-          <span class="bg-blue-100 text-[#3483FA] text-xs font-bold px-2.5 py-0.5 rounded-full">
+          <span id="chk-badge" class="bg-blue-100 text-[#3483FA] text-xs font-bold px-2.5 py-0.5 rounded-full">
             RESERVA ACTIVA
           </span>
-          <h2 class="text-lg font-bold text-slate-900 mt-1">Completa tu pago antes de que expire tu reserva</h2>
+          <h2 id="chk-titulo" class="text-lg font-bold text-slate-900 mt-1">Completa tu pago antes de que expire tu reserva</h2>
         </div>
 
         <!-- Temporizador en vivo -->
-        <div class="bg-amber-50 border border-amber-300 px-4 py-2 rounded-lg text-center">
+        <div id="chk-timer-box" class="bg-amber-50 border border-amber-300 px-4 py-2 rounded-lg text-center">
           <p class="text-[10px] uppercase font-bold text-amber-800">Tiempo restante</p>
           <p id="chk-timer" class="text-xl font-mono font-extrabold text-amber-900">--:--</p>
         </div>
@@ -254,9 +254,9 @@
           <label class="block text-xs font-semibold text-slate-700 mb-1.5">Selecciona tu medio de pago:</label>
           <select id="chk-tarjeta" onchange="onCambioTarjeta()"
             class="w-full border border-slate-300 rounded-md px-3 py-2.5 text-sm bg-white">
-            <option value="tok_visa">💳 Visa terminada en 4242</option>
-            <option value="tok_mastercard">💳 Mastercard terminada en 5555</option>
-            <option value="tok_chargeDeclined">💳 Tarjeta sin fondos (Simular rechazo)</option>
+            <option value="pm_card_visa">💳 Visa terminada en 4242</option>
+            <option value="pm_card_mastercard">💳 Mastercard terminada en 5555</option>
+            <option value="pm_card_chargeDeclinedInsufficientFunds">💳 Tarjeta sin fondos (Simular rechazo)</option>
             <option value="ADD_CARD">➕ Agregar tarjeta</option>
           </select>
 
@@ -285,12 +285,12 @@
           </div>
         </div>
 
-        <div class="md:col-span-3 md:pt-5 space-y-2">
+        <div id="chk-acciones" class="md:col-span-3 md:pt-5 space-y-2">
           <button id="btn-pagar" onclick="procesarPago()"
             class="w-full bg-[#3483FA] hover:bg-[#2968C8] text-white font-bold text-sm py-3 px-4 rounded-md shadow transition">
             Pagar
           </button>
-          <button type="button" onclick="cancelarReservaUI()"
+          <button id="btn-cancelar" type="button" onclick="cancelarReservaUI()"
             class="w-full bg-white hover:bg-slate-100 text-slate-600 font-semibold text-xs py-2.5 px-4 rounded-md border border-slate-300 transition">
             Cancelar
           </button>
@@ -339,10 +339,12 @@
   <script>
     const SPRING_URL = "http://localhost:8080/api/v1";
     const MULE_URL = "http://localhost:8081/api/v1";
+    // Id del usuario COMPRADOR creado en Spring (POST /admin/usuarios con rol COMPRADOR).
+    const COMPRADOR_ID = 2;
 
     let reservaActual = null;
     let timerInterval = null;
-    let ultimaTarjetaValida = "tok_visa";
+    let ultimaTarjetaValida = "pm_card_visa";
 
     // Estado de notificaciones de la campana
     let notificaciones = [];
@@ -493,7 +495,7 @@
         const res = await fetch(`${SPRING_URL}/productos/${prod.id}/demanda`);
         if (res.ok) {
           const data = await res.json();
-          document.getElementById("demanda-count").textContent = data.compradoresEnEspera ?? 0;
+          document.getElementById("demanda-count").textContent = data.unidadesPendientes ?? 0;
         }
       } catch (_) {}
     }
@@ -521,13 +523,17 @@
         const res = await fetch(`${SPRING_URL}/reservas`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ productoId: prod.id, cantidad })
+          body: JSON.stringify({ usuarioId: COMPRADOR_ID, productoId: prod.id, cantidad })
         });
 
         if (res.ok) {
           const reserva = await res.json();
+          // Spring devuelve cantidadSolicitada / subtotal / fechaLimitePago; el resto del panel usa estos alias.
+          reserva.cantidad = reserva.cantidadSolicitada;
+          reserva.monto = reserva.subtotal;
+          reserva.fechaVencimiento = reserva.fechaLimitePago;
           reservaActual = reserva;
-          logTech(`POST /reservas ➔ 200 OK (Reserva #${reserva.id}, vence ${reserva.fechaVencimiento})`);
+          logTech(`POST /reservas ➔ ${res.status} (Reserva #${reserva.id}, ${reserva.estado}, paga antes de ${reserva.fechaLimitePago})`);
 
           agregarNotificacion({
             icono: "🛍️",
@@ -540,8 +546,15 @@
         } else {
           const errText = await res.text();
           logTech(`POST /reservas ➔ ${res.status} (${errText})`);
-          document.getElementById("panel-reservar").classList.add("hidden");
-          document.getElementById("panel-sin-stock").classList.remove("hidden");
+          let motivo = errText;
+          try { motivo = JSON.parse(errText).message || errText; } catch (_) {}
+          alert(`No se pudo reservar: ${motivo}`);
+          agregarNotificacion({
+            icono: "⚠️",
+            titulo: "No se pudo crear la reserva",
+            mensaje: motivo,
+            tipo: "warning"
+          });
         }
       } catch (err) {
         logTech(`Error de conexión con Spring: ${err.message}`);
@@ -590,6 +603,23 @@
       const sec = document.getElementById("seccion-checkout");
       sec.classList.remove("hidden");
       document.getElementById("resultado-pago").classList.add("hidden");
+
+      // Restaurar el checkout a su estado inicial para una nueva reserva.
+      document.getElementById("chk-acciones").classList.remove("hidden");
+      document.getElementById("chk-tarjeta").disabled = false;
+
+      const badge = document.getElementById("chk-badge");
+      badge.className = "bg-blue-100 text-[#3483FA] text-xs font-bold px-2.5 py-0.5 rounded-full";
+      badge.textContent = "RESERVA ACTIVA";
+
+      document.getElementById("chk-titulo").textContent = "Completa tu pago antes de que expire tu reserva";
+
+      const timerBox = document.getElementById("chk-timer-box");
+      timerBox.className = "bg-amber-50 border border-amber-300 px-4 py-2 rounded-lg text-center";
+      timerBox.innerHTML = `
+        <p class="text-[10px] uppercase font-bold text-amber-800">Tiempo restante</p>
+        <p id="chk-timer" class="text-xl font-mono font-extrabold text-amber-900">--:--</p>
+      `;
 
       const monto = reserva.monto ?? (prod.precio * reserva.cantidad);
       document.getElementById("chk-producto").textContent = prod.titulo;
@@ -676,22 +706,22 @@
       }
       const ultimos4 = rawNum.slice(-4);
       const marca = rawNum.startsWith("5") ? "Mastercard" : "Visa";
-      const token = `tok_${marca.toLowerCase()}_${ultimos4}`;
+      const paymentMethod = "pm_card_visa";
 
       const sel = document.getElementById("chk-tarjeta");
       const addOpt = sel.querySelector('option[value="ADD_CARD"]');
       const nuevaOpt = document.createElement("option");
-      nuevaOpt.value = token;
+      nuevaOpt.value = paymentMethod;
       nuevaOpt.textContent = `💳 ${marca} terminada en ${ultimos4}`;
       sel.insertBefore(nuevaOpt, addOpt);
 
-      sel.value = token;
-      ultimaTarjetaValida = token;
+      sel.value = paymentMethod;
+      ultimaTarjetaValida = paymentMethod;
       document.getElementById("nueva-tarjeta-num").value = "";
       document.getElementById("nueva-tarjeta-exp").value = "";
       document.getElementById("nueva-tarjeta-cvv").value = "";
       document.getElementById("form-nueva-tarjeta").classList.add("hidden");
-      logTech(`Tarjeta agregada al selector (${marca} **** ${ultimos4} ➔ ${token})`);
+      logTech(`Tarjeta agregada al selector (${marca} **** ${ultimos4} ➔ ${paymentMethod})`);
     }
 
     // 4. Comprador paga vía MuleSoft (:8081)
@@ -729,15 +759,35 @@
         resBox.classList.remove("hidden");
         if (res.status === 200 && data.estado === "APROBADO") {
           clearInterval(timerInterval);
+
+          document.getElementById("chk-acciones").classList.add("hidden");
+          document.getElementById("chk-tarjeta").disabled = true;
+
+          const badge = document.getElementById("chk-badge");
+          badge.className = "bg-emerald-100 text-emerald-700 text-xs font-bold px-2.5 py-0.5 rounded-full";
+          badge.textContent = "RESERVA CONFIRMADA";
+          document.getElementById("chk-titulo").textContent = "Tu pago fue procesado correctamente";
+
+          const timerBox = document.getElementById("chk-timer-box");
+          timerBox.className = "bg-emerald-50 border border-emerald-300 px-4 py-2.5 rounded-lg flex items-center gap-2 text-emerald-700";
+          timerBox.innerHTML = `
+            <svg class="w-5 h-5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2"
+              viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 13l4 4L19 7" />
+            </svg>
+            <span class="text-sm font-semibold">Estado: Pagado</span>
+          `;
+
           resBox.className = "mt-4 p-4 rounded-lg text-sm bg-emerald-50 border border-emerald-300 text-emerald-900";
-          resBox.innerHTML = `<strong>🎉 ¡Pago aprobado!</strong> Tu compra está confirmada. Código de operación: <code>${data.codigoTransaccion}</code>.`;
+          resBox.innerHTML = `<strong>🎉 ¡Pago aprobado!</strong> Tu reserva está confirmada. Código de operación: <code>${data.codigoTransaccion}</code>.`;
 
           agregarNotificacion({
             icono: "✅",
-            titulo: "¡Pago aprobado! Alistando pedido",
-            mensaje: `Tu compra de "${tituloProd}" fue confirmada (${data.codigoTransaccion}). Ya estamos preparando tu envío.`,
+            titulo: "¡Pago aprobado!",
+            mensaje: `Tu pago de "${tituloProd}" fue confirmado (${data.codigoTransaccion}). Te avisaremos cuando se asigne el stock.`,
             tipo: "success"
           });
+          seguirEstadoReserva(reservaActual.id, tituloProd);
         } else if (res.status === 503) {
           resBox.className = "mt-4 p-4 rounded-lg text-sm bg-amber-50 border border-amber-300 text-amber-900";
           resBox.innerHTML = `<strong>⚠️ Pasarela temporalmente no disponible:</strong> ${data.mensaje}`;
@@ -770,6 +820,42 @@
       }
     }
 
+    // Después de pagar, la reserva espera stock en la cola FIFO. Se consulta su estado hasta completarse.
+    let seguimientoReserva = null;
+    async function seguirEstadoReserva(reservaId, titulo) {
+      if (seguimientoReserva) clearInterval(seguimientoReserva);
+      let ultimo = null;
+      let intentos = 0;
+      const textos = {
+        PAGADA: ["⏳", "Pago recibido, esperando stock", `Tu reserva #${reservaId} de "${titulo}" está en la cola. Se asignará por orden de llegada.`, "warning"],
+        PARCIALMENTE_ASIGNADA: ["📦", "Stock asignado parcialmente", `Recibiste parte de las unidades de "${titulo}". El resto llegará cuando haya reposición.`, "info"],
+        COMPLETADA: ["✅", "¡Stock asignado! Alistando pedido", `Tu reserva #${reservaId} de "${titulo}" está completa y ya estamos alistando tu envío.`, "success"],
+        EN_GRACIA: ["⏰", "Plazo de entrega vencido", `La reserva #${reservaId} entró en período de gracia.`, "warning"],
+        CANCELADA_POR_DEMORA: ["🚫", "Reserva cancelada por demora", `La reserva #${reservaId} fue cancelada y se reembolsará tu pago.`, "danger"]
+      };
+      const consultar = async () => {
+        intentos++;
+        try {
+          const res = await fetch(`${SPRING_URL}/reservas/${reservaId}`);
+          if (!res.ok) return;
+          const r = await res.json();
+          const estado = r.estado || (r.reserva && r.reserva.estado);
+          if (estado && estado !== ultimo) {
+            ultimo = estado;
+            logTech(`GET /reservas/${reservaId} ➔ ${estado}`);
+            const t = textos[estado];
+            if (t) agregarNotificacion({ icono: t[0], titulo: t[1], mensaje: t[2], tipo: t[3] });
+            actualizarDemanda();
+          }
+          if (estado === "COMPLETADA" || estado === "CANCELADA_POR_DEMORA" || intentos > 120) {
+            clearInterval(seguimientoReserva);
+          }
+        } catch (_) {}
+      };
+      consultar();
+      seguimientoReserva = setInterval(consultar, 5000);
+    }
+
     // Utilidad oculta para simular reposición en vivo
     async function simularReposicionVendedor() {
       const prod = getProductoSeleccionado();
@@ -781,9 +867,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cantidad })
         });
-        const txt = await res.text();
-        fb.textContent = `✓ ${txt}`;
-        logTech(`POST /productos/${prod.id}/reponer (+${cantidad}) ➔ ${txt}`);
+        let txt = await res.text();
+        try { const j = JSON.parse(txt); txt = j.mensaje ? `${j.mensaje} (stock disponible: ${j.stockDisponible})` : txt; } catch (_) {}
+        fb.textContent = res.ok ? `✓ ${txt}` : `✗ ${res.status}: ${txt}`;
+        logTech(`POST /productos/${prod.id}/reponer (+${cantidad}) ➔ ${res.status} ${txt}`);
 
         // Si el comprador estaba en lista de espera para este producto, notificar alistamiento
         if (enListaEsperaPorProducto[prod.id]) {
@@ -834,7 +921,6 @@
 
     // Inicializar
     actualizarDemanda();
-    setInterval(sincronizarNotificacionesMule, 5000);
   </script>
 </body>
 </html>

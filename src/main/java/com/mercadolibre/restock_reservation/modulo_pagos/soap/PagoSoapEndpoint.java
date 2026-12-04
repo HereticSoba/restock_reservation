@@ -29,7 +29,8 @@ public class PagoSoapEndpoint {
         try {
             Pago pago = pagoService.procesarPago(
                     request.getReservaId(),
-                    request.getClaveIdempotencia()
+                    request.getClaveIdempotencia(),
+                    request.getTarjeta()
             );
 
             response.setEstado(pago.getEstado().name());
